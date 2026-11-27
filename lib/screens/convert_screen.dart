@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../theme/app_colors.dart';
 import '../widgets/spark_painter.dart';
+import '../services/currency_service.dart';
 
 class ConvertScreen extends StatefulWidget {
   const ConvertScreen({super.key});
@@ -11,25 +13,79 @@ class ConvertScreen extends StatefulWidget {
 }
 
 class _ConvertScreenState extends State<ConvertScreen> {
-  // Mock rates are expressed as units of each currency for 1 USD.
-  static const Map<String, double> _rates = {
-    'USD': 1.0,
-    'EUR': 0.9214,
-    'PKR': 278.0,
-    'GBP': 0.7872,
-  };
-  static const Map<String, String> _flags = {
-    'USD': '🇺🇸',
-    'EUR': '🇪🇺',
-    'PKR': '🇵🇰',
-    'GBP': '🇬🇧',
-  };
+  final _service = CurrencyService.instance;
+  RateSnapshot? _snapshot;
+  String? _loadError;
 
   String amount = '1000.00';
   String sendCode = 'USD';
   String receiveCode = 'EUR';
-  String lastUpdated = _formatTime(DateTime.now());
+  String lastUpdated = 'Waiting for rates';
   bool isRefreshing = false;
+
+  Map<String, double> get _rates => _snapshot?.rates ?? {'USD': 1, 'EUR': 1};
+
+  @override
+  void initState() {
+    super.initState();
+    _service.addListener(_preferencesChanged);
+    _loadRates();
+  }
+
+  @override
+  void dispose() {
+    _service.removeListener(_preferencesChanged);
+    super.dispose();
+  }
+
+  void _preferencesChanged() {
+    if (!mounted) return;
+    setState(() {
+      if (_service.isReady && _rates.containsKey(_service.baseCurrency)) {
+        sendCode = _service.baseCurrency;
+      }
+    });
+    if (_service.isReady && _service.autoRefresh && _snapshot == null) {
+      _loadRates();
+    }
+  }
+
+  Future<void> _loadRates({bool force = false}) async {
+    try {
+      final snapshot = await _service.fetchRates(force: force);
+      if (!mounted) return;
+      setState(() {
+        _snapshot = snapshot;
+        _loadError = null;
+        lastUpdated = _formatTime(snapshot.updatedAt.toLocal());
+        if (_service.isReady &&
+            snapshot.rates.containsKey(_service.baseCurrency)) {
+          sendCode = _service.baseCurrency;
+        }
+        if (!snapshot.rates.containsKey(receiveCode)) {
+          receiveCode = snapshot.rates.keys.firstWhere(
+            (code) => code != sendCode,
+            orElse: () => sendCode,
+          );
+        }
+      });
+      if (force && snapshot.isCached && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Offline: showing the last cached rates.'),
+          ),
+        );
+      }
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _loadError = error.toString());
+      if (force) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not refresh rates: $error')),
+        );
+      }
+    }
+  }
 
   static String _formatTime(DateTime time) {
     final hour = time.hour % 12 == 0 ? 12 : time.hour % 12;
@@ -39,14 +95,16 @@ class _ConvertScreenState extends State<ConvertScreen> {
     return '$hour:$minute:$second $period';
   }
 
-  double get _exchangeRate => _rates[receiveCode]! / _rates[sendCode]!;
+  double get _exchangeRate =>
+      (_rates[receiveCode] ?? 1) / (_rates[sendCode] ?? 1);
 
   String get _receiveAmount {
     final value = double.tryParse(amount.replaceAll(',', '')) ?? 0;
-    return (value * _exchangeRate).toStringAsFixed(2);
+    return (value * _exchangeRate).toStringAsFixed(_service.decimalPrecision);
   }
 
   void _pressKey(String value) {
+    if (_service.haptics) HapticFeedback.selectionClick();
     setState(() {
       final plainAmount = amount.replaceAll(',', '');
       if (value == '⌫') {
@@ -86,13 +144,9 @@ class _ConvertScreenState extends State<ConvertScreen> {
   Future<void> _refreshRates() async {
     if (isRefreshing) return;
     setState(() => isRefreshing = true);
-    // Simulate a short refresh; the local mock rates remain unchanged.
-    await Future<void>.delayed(const Duration(milliseconds: 800));
+    await _loadRates(force: true);
     if (!mounted) return;
-    setState(() {
-      lastUpdated = _formatTime(DateTime.now());
-      isRefreshing = false;
-    });
+    setState(() => isRefreshing = false);
   }
 
   void _selectCurrency(bool isSend, String code) {
@@ -123,7 +177,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
             Row(
               children: [
                 const Text(
-                  'FXPulse',
+                  'currency converter',
                   style: TextStyle(
                     fontSize: 24,
                     fontWeight: FontWeight.w800,
@@ -140,15 +194,19 @@ class _ConvertScreenState extends State<ConvertScreen> {
                     color: const Color(0xFFE5F5EF),
                     borderRadius: BorderRadius.circular(30),
                   ),
-                  child: const Row(
+                  child: Row(
                     children: [
                       Icon(Icons.circle, size: 7, color: green),
                       SizedBox(width: 6),
                       Text(
-                        'Mock rates',
+                        _snapshot == null
+                            ? 'Loading rates'
+                            : (_snapshot!.isCached
+                                  ? 'Offline Cached'
+                                  : 'Live Rates'),
                         style: TextStyle(
                           fontSize: 10,
-                          color: green,
+                          color: _snapshot?.isCached == true ? muted : green,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -157,7 +215,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
                 ),
                 IconButton(
                   onPressed: isRefreshing ? null : _refreshRates,
-                  tooltip: 'Refresh mock rates',
+                  tooltip: 'Refresh live rates',
                   icon: isRefreshing
                       ? const SizedBox(
                           width: 18,
@@ -182,6 +240,14 @@ class _ConvertScreenState extends State<ConvertScreen> {
               ),
             ),
             const SizedBox(height: 12),
+            if (_loadError != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Rates unavailable: $_loadError',
+                  style: const TextStyle(color: muted, fontSize: 11),
+                ),
+              ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
               decoration: BoxDecoration(
@@ -366,7 +432,9 @@ class _ConvertScreenState extends State<ConvertScreen> {
                     .map(
                       (currency) => PopupMenuItem(
                         value: currency,
-                        child: Text('${_flags[currency]}  $currency'),
+                        child: Text(
+                          '${CurrencyService.currencyFlags[currency] ?? '💱'}  $currency',
+                        ),
                       ),
                     )
                     .toList(),
@@ -382,7 +450,7 @@ class _ConvertScreenState extends State<ConvertScreen> {
                   child: Row(
                     children: [
                       Text(
-                        _flags[code] ?? '💱',
+                        CurrencyService.currencyFlags[code] ?? '💱',
                         style: const TextStyle(fontSize: 20),
                       ),
                       const SizedBox(width: 7),

@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../theme/app_colors.dart';
 import '../widgets/app_header.dart';
+import '../services/currency_service.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -11,18 +13,102 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   bool offline = true, refresh = true, haptics = true;
-  bool _syncing = false;
-  String _cacheSize = '142 KB';
   String base = 'USD', expiry = 'Every 6 hours', precision = '4 (0.0000)';
-  Future<void> _forceSync() async {
-    if (_syncing) return;
-    setState(() => _syncing = true);
-    await Future<void>.delayed(const Duration(seconds: 2));
-    if (!mounted) return;
-    setState(() => _syncing = false);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Cached rates fetched successfully')),
+  final _service = CurrencyService.instance;
+  String lastSynced = 'Not synced yet', cacheSize = '0 KB', cachedPairs = '0';
+  bool syncing = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _service.addListener(_serviceChanged);
+    _loadSettings();
+  }
+
+  @override
+  void dispose() {
+    _service.removeListener(_serviceChanged);
+    super.dispose();
+  }
+
+  void _serviceChanged() {
+    if (!mounted || !_service.isReady) return;
+    setState(() {
+      offline = _service.offlineMode;
+      refresh = _service.autoRefresh;
+      haptics = _service.haptics;
+      base = _service.baseCurrency;
+      final digits = _service.decimalPrecision;
+      precision =
+          '$digits (${(1 / List<double>.filled(digits, 10).fold(1.0, (a, b) => a * b)).toStringAsFixed(digits)})';
+    });
+  }
+
+  Future<void> _loadSettings() async {
+    await _service.initialize();
+    final cached = await _service.cachedRates();
+    if (cached != null && mounted) {
+      setState(() {
+        lastSynced = '${cached.updatedAt.toLocal()} (cached)';
+        cachedPairs = '${cached.rates.length}';
+      });
+    }
+    await _updateCacheStats();
+    _serviceChanged();
+  }
+
+  Future<void> _updateCacheStats() async {
+    final bytes = await _service.cacheFootprintBytes();
+    final count = await _service.cachedCurrencyCount();
+    if (mounted) {
+      setState(() {
+        cacheSize = '${(bytes / 1024).toStringAsFixed(1)} KB';
+        cachedPairs = '$count';
+      });
+    }
+  }
+
+  Future<void> _copyApiUrl() async {
+    await Clipboard.setData(
+      const ClipboardData(text: 'https://api.frankfurter.dev/v1/latest'),
     );
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('API URL copied.')));
+    }
+  }
+
+  Future<void> _syncRates() async {
+    if (syncing) return;
+    setState(() => syncing = true);
+    try {
+      final result = await _service.fetchRates(base: base, force: true);
+      if (!mounted) return;
+      setState(() {
+        lastSynced =
+            '${result.updatedAt.toLocal()}${result.isCached ? ' (cached)' : ''}';
+        cachedPairs = '${result.rates.length}';
+      });
+      await _updateCacheStats();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              result.isCached
+                  ? 'Offline: loaded cached rates.'
+                  : 'Rates synced successfully.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Sync failed: $error')));
+      }
+    } finally {
+      if (mounted) setState(() => syncing = false);
+    }
   }
 
   @override
@@ -37,7 +123,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
       const SizedBox(height: 4),
       const Text(
-        'Manage Frankfurter API sync, local Room storage, and app preferences',
+        'Manage Frankfurter API sync, local rate cache, and app preferences',
         style: TextStyle(fontSize: 14, height: 1.45, color: Color(0xFF454A5C)),
       ),
       const SizedBox(height: 16),
@@ -60,7 +146,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               TextButton.icon(
-                onPressed: () {},
+                onPressed: _copyApiUrl,
                 icon: const Icon(Icons.copy_rounded, size: 14),
                 label: const Text('Copy', style: TextStyle(fontSize: 11)),
                 style: TextButton.styleFrom(
@@ -80,20 +166,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 width: double.infinity,
                 height: 44,
                 child: FilledButton.icon(
-                  onPressed: _syncing ? null : _forceSync,
-                  icon: _syncing
+                  onPressed: syncing ? null : _syncRates,
+                  icon: syncing
                       ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
                       : const Icon(Icons.sync_rounded, size: 16),
-                  label: Text(
-                    _syncing ? 'Fetching Cached Rates…' : 'Force API Sync Now',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  label: const Text(
+                    'Force API Sync Now',
+                    style: TextStyle(fontWeight: FontWeight.w700),
                   ),
                   style: FilledButton.styleFrom(
                     backgroundColor: blue,
@@ -104,23 +190,23 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ),
               ),
               const SizedBox(height: 8),
-              const Text(
-                '◷  Last Synced: Today at 14:32:10',
-                style: TextStyle(fontSize: 12, color: Color(0xFF454A5C)),
+              Text(
+                '◷  Last Synced: $lastSynced',
+                style: const TextStyle(fontSize: 12, color: Color(0xFF454A5C)),
               ),
             ],
           ),
         ),
       ]),
       const SizedBox(height: 16),
-      _sectionHeader('OFFLINE & ROOM STORAGE', 'SQLite Engine'),
+      _sectionHeader('OFFLINE & LOCAL CACHE', 'SharedPreferences'),
       _panel([
         _switchTile(
           Icons.cloud_off_outlined,
           'Offline Mode',
           'Serve cached exchange rates when offline',
           offline,
-              (v) => setState(() => offline = v),
+          (v) => _service.setOfflineMode(v),
         ),
         _divider(),
         _choiceTile(
@@ -129,7 +215,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Background invalidation\nfrequency',
           expiry,
           ['Every hour', 'Every 6 hours', 'Every 12 hours', 'Every day'],
-              (v) => setState(() => expiry = v),
+          (v) => setState(() => expiry = v),
         ),
         _divider(),
         Padding(
@@ -146,7 +232,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   const SizedBox(width: 8),
                   const Text(
-                    'Local Room Database',
+                    'Local Rate Cache',
                     style: TextStyle(
                       fontWeight: FontWeight.w700,
                       fontSize: 13,
@@ -154,15 +240,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   const Spacer(),
-                  _badge('Synced', green),
+                  _badge(offline ? 'Offline' : 'Ready', green),
                 ],
               ),
               const SizedBox(height: 12),
               Row(
                 children: [
-                  Expanded(child: _stat('Storage Footprint', _cacheSize)),
+                  Expanded(child: _stat('Storage Footprint', cacheSize)),
                   const SizedBox(width: 8),
-                  Expanded(child: _stat('Cached Pairs', '34 Pairs')),
+                  Expanded(child: _stat('Cached Pairs', '$cachedPairs Pairs')),
                 ],
               ),
               const SizedBox(height: 12),
@@ -170,10 +256,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 width: double.infinity,
                 height: 40,
                 child: OutlinedButton.icon(
-                  onPressed: _confirmClear,
+                  onPressed: () => _confirmClear(context),
                   icon: const Icon(Icons.delete_outline_rounded, size: 16),
                   label: const Text(
-                    'Clear Cache & Reset Room DB',
+                    'Clear Cache & Reset',
                     style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                   ),
                   style: OutlinedButton.styleFrom(
@@ -197,8 +283,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Base Currency',
           'Default calculation standard',
           base,
-          ['USD', 'EUR', 'GBP', 'JPY', 'PKR'],
-              (v) => setState(() => base = v),
+          CurrencyService.currencyNames.keys.toList()..sort(),
+          (v) => _service.setBaseCurrency(v),
           compact: true,
         ),
         _divider(),
@@ -208,7 +294,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Rounding threshold for rates',
           precision,
           ['2 (0.00)', '3 (0.000)', '4 (0.0000)', '6 (0.000000)'],
-              (v) => setState(() => precision = v),
+          (v) => _service.setDecimalPrecision(int.parse(v.split(' ').first)),
           compact: true,
         ),
         _divider(),
@@ -217,7 +303,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Auto-Refresh on Launch',
           'Fetch fresh rates upon opening',
           refresh,
-              (v) => setState(() => refresh = v),
+          (v) => _service.setAutoRefresh(v),
         ),
         _divider(),
         _switchTile(
@@ -225,7 +311,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'Haptic Feedback',
           'Tactile feedback on keypad input',
           haptics,
-              (v) => setState(() => haptics = v),
+          (v) => _service.setHaptics(v),
         ),
       ]),
     ],
@@ -329,12 +415,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ),
   );
   Widget _switchTile(
-      IconData icon,
-      String title,
-      String subtitle,
-      bool value,
-      ValueChanged<bool> onChanged,
-      ) => Padding(
+    IconData icon,
+    String title,
+    String subtitle,
+    bool value,
+    ValueChanged<bool> onChanged,
+  ) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
     child: Row(
       children: [
@@ -374,14 +460,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     ),
   );
   Widget _choiceTile(
-      IconData icon,
-      String title,
-      String subtitle,
-      String value,
-      List<String> options,
-      ValueChanged<String> onChanged, {
-        bool compact = false,
-      }) => Padding(
+    IconData icon,
+    String title,
+    String subtitle,
+    String value,
+    List<String> options,
+    ValueChanged<String> onChanged, {
+    bool compact = false,
+  }) => Padding(
     padding: EdgeInsets.symmetric(horizontal: 16, vertical: compact ? 11 : 13),
     child: Row(
       children: [
@@ -485,30 +571,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ],
     ),
   );
-  Future<void> _confirmClear() async {
-    final confirmed = await showDialog<bool>(
+  void _confirmClear(BuildContext context) {
+    showDialog<void>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Clear local cache?'),
         content: const Text(
-          'Cached exchange rates and local database records will be removed.',
+          'Cached exchange rates and trend history will be removed. Your preferences and favorites will remain saved.',
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
+            onPressed: () => Navigator.pop(context),
             child: const Text('Cancel'),
           ),
           TextButton(
-            onPressed: () => Navigator.pop(context, true),
+            onPressed: () async {
+              Navigator.pop(context);
+              await _service.clearCache();
+              if (!mounted) return;
+              setState(() {
+                cacheSize = '0 KB';
+                cachedPairs = '0';
+                lastSynced = 'Cache cleared';
+              });
+              ScaffoldMessenger.of(this.context).showSnackBar(
+                const SnackBar(
+                  content: Text('Cached rates and trend history cleared.'),
+                ),
+              );
+            },
             child: const Text('Clear', style: TextStyle(color: Colors.red)),
           ),
         ],
       ),
-    );
-    if (confirmed != true || !mounted) return;
-    setState(() => _cacheSize = '0 KB');
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Cache cleared successfully')),
     );
   }
 }

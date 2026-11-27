@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
 import '../widgets/spark_painter.dart';
+import '../services/currency_service.dart';
 
 class _Currency {
   const _Currency({
@@ -35,125 +36,59 @@ class WatchlistScreen extends StatefulWidget {
 class _WatchlistScreenState extends State<WatchlistScreen> {
   String filter = 'All';
   String searchQuery = '';
-  final Set<String> favorites = {'EUR', 'JPY'};
+  final _service = CurrencyService.instance;
+  RateSnapshot? snapshot;
+  String? loadError;
+  Set<String> get favorites => _service.favorites;
 
-  // Static sample data keeps this screen fully local for the frontend demo.
-  static const List<_Currency> currencies = [
-    _Currency(
-      flag: '🇪🇺',
-      code: 'EUR',
-      name: 'Euro',
-      rate: '0.9214',
-      change: '+0.32%',
-      isPositive: true,
-      region: 'Europe',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇬🇧',
-      code: 'GBP',
-      name: 'British Pound',
-      rate: '0.7872',
-      change: '+0.18%',
-      isPositive: true,
-      region: 'Europe',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇨🇭',
-      code: 'CHF',
-      name: 'Swiss Franc',
-      rate: '0.8951',
-      change: '+0.09%',
-      isPositive: true,
-      region: 'Europe',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇯🇵',
-      code: 'JPY',
-      name: 'Japanese Yen',
-      rate: '149.82',
-      change: '-0.24%',
-      isPositive: false,
-      region: 'Asia-Pacific',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇨🇳',
-      code: 'CNY',
-      name: 'Chinese Yuan',
-      rate: '7.24',
-      change: '+0.11%',
-      isPositive: true,
-      region: 'Asia-Pacific',
-    ),
-    _Currency(
-      flag: '🇮🇳',
-      code: 'INR',
-      name: 'Indian Rupee',
-      rate: '83.42',
-      change: '+0.07%',
-      isPositive: true,
-      region: 'Asia-Pacific',
-    ),
-    _Currency(
-      flag: '🇦🇺',
-      code: 'AUD',
-      name: 'Australian Dollar',
-      rate: '1.5120',
-      change: '-0.15%',
-      isPositive: false,
-      region: 'Asia-Pacific',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇨🇦',
-      code: 'CAD',
-      name: 'Canadian Dollar',
-      rate: '1.3651',
-      change: '-0.11%',
-      isPositive: false,
-      region: 'Americas',
-      isMajor: true,
-    ),
-    _Currency(
-      flag: '🇳🇿',
-      code: 'NZD',
-      name: 'New Zealand Dollar',
-      rate: '1.6470',
-      change: '+0.05%',
-      isPositive: true,
-      region: 'Asia-Pacific',
-    ),
-    _Currency(
-      flag: '🇵🇰',
-      code: 'PKR',
-      name: 'Pakistani Rupee',
-      rate: '278.00',
-      change: '-0.08%',
-      isPositive: false,
-      region: 'Asia-Pacific',
-    ),
-    _Currency(
-      flag: '🇸🇬',
-      code: 'SGD',
-      name: 'Singapore Dollar',
-      rate: '1.3420',
-      change: '+0.12%',
-      isPositive: true,
-      region: 'Asia-Pacific',
-    ),
-    _Currency(
-      flag: '🇲🇽',
-      code: 'MXN',
-      name: 'Mexican Peso',
-      rate: '16.72',
-      change: '+0.21%',
-      isPositive: true,
-      region: 'Americas',
-    ),
-  ];
+  @override
+  void initState() {
+    super.initState();
+    _service.addListener(_serviceChanged);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _service.removeListener(_serviceChanged);
+    super.dispose();
+  }
+
+  void _serviceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _load() async {
+    try {
+      final result = await _service.fetchRates();
+      if (mounted) {
+        setState(() {
+          snapshot = result;
+          loadError = null;
+        });
+      }
+    } catch (error) {
+      if (mounted) setState(() => loadError = error.toString());
+    }
+  }
+
+  List<_Currency> get currencies {
+    final rates = snapshot?.rates;
+    if (rates == null) return [];
+    return rates.entries.map((entry) {
+      final code = entry.key;
+      return _Currency(
+        flag: CurrencyService.currencyFlags[code] ?? '💱',
+        code: code,
+        name: CurrencyService.currencyNames[code] ?? code,
+        rate: entry.value.toStringAsFixed(_service.decimalPrecision),
+        change: '—',
+        isPositive: true,
+        region: CurrencyService.regionFor(code),
+        isMajor: CurrencyService.majorCurrencies.contains(code),
+      );
+    }).toList()..sort((a, b) => a.code.compareTo(b.code));
+  }
 
   List<_Currency> get filteredCurrencies {
     final query = searchQuery.trim().toLowerCase();
@@ -187,6 +122,15 @@ class _WatchlistScreenState extends State<WatchlistScreen> {
                 fontWeight: FontWeight.w800,
                 color: ink,
               ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              snapshot == null
+                  ? (loadError == null
+                        ? 'Loading exchange rates…'
+                        : 'Cached rates unavailable')
+                  : '${snapshot!.isCached ? 'Offline cached' : 'Live rates'} · Base ${snapshot!.base}',
+              style: const TextStyle(fontSize: 11, color: muted),
             ),
             const SizedBox(height: 15),
             TextField(
@@ -250,9 +194,9 @@ class _WatchlistScreenState extends State<WatchlistScreen> {
             const SizedBox(height: 21),
             Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Text(
-                    'Favorite pairs vs USD',
+                    'Favorite pairs vs ${_service.baseCurrency}',
                     style: TextStyle(
                       fontSize: 18,
                       fontWeight: FontWeight.w800,
@@ -281,7 +225,15 @@ class _WatchlistScreenState extends State<WatchlistScreen> {
               ],
             ),
             const SizedBox(height: 12),
-            if (filteredCurrencies.isEmpty)
+            if (snapshot == null && loadError != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 30),
+                child: Text(
+                  'Could not load market rates: $loadError',
+                  style: const TextStyle(color: muted),
+                ),
+              )
+            else if (filteredCurrencies.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 36),
                 child: Column(
@@ -318,7 +270,7 @@ class _WatchlistScreenState extends State<WatchlistScreen> {
                   SizedBox(width: 9),
                   Expanded(
                     child: Text(
-                      'Rates are sample values for this frontend demonstration.',
+                      'Rates use the selected base currency. Daily percentage change is unavailable from the latest-rates endpoint.',
                       style: TextStyle(
                         color: ink,
                         fontSize: 11,
@@ -401,13 +353,7 @@ class _WatchlistScreenState extends State<WatchlistScreen> {
                   ? 'Remove from favorites'
                   : 'Add to favorites',
               visualDensity: VisualDensity.compact,
-              onPressed: () => setState(() {
-                if (isFavorite) {
-                  favorites.remove(currency.code);
-                } else {
-                  favorites.add(currency.code);
-                }
-              }),
+              onPressed: () => _service.toggleFavorite(currency.code),
               icon: Icon(
                 isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
                 color: isFavorite ? const Color(0xFFE9AD41) : muted,

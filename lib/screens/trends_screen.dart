@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../theme/app_colors.dart';
 import '../widgets/app_header.dart';
+import '../services/currency_service.dart';
 
 class TrendsScreen extends StatefulWidget {
   const TrendsScreen({super.key});
@@ -11,29 +12,119 @@ class TrendsScreen extends StatefulWidget {
 
 class _TrendsScreenState extends State<TrendsScreen> {
   String period = '1M';
-  static const _history = <String, _PeriodData>{
-    '1D': _PeriodData(
-      rate: '0.9231', change: '+0.0017 (+0.18%)', inverse: '1.0833',
-      caption: 'Past 24 hours', dates: ['09:00', '12:00', '15:00', '18:00', 'Now'],
-      tooltip: 'Now  0.9231 EUR', values: [.72, .63, .70, .50, .57, .38, .47, .26, .35, .20],
-      selectedIndex: 9,
-    ),
-    '1W': _PeriodData(
-      rate: '0.9226', change: '+0.0012 (+0.13%)', inverse: '1.0839',
-      caption: 'Past 7 days', dates: ['May 14', 'May 16', 'May 18', 'May 19', 'May 20'],
-      tooltip: 'May 20  0.9226 EUR', values: [.79, .68, .75, .50, .56, .34, .43, .18, .31, .27],
-      selectedIndex: 8,
-    ),
-    '1M': _PeriodData(
-      rate: '0.9214', change: '+0.0038 (+0.41%)', inverse: '1.0853',
-      caption: 'Past 30 days', dates: ['Apr 20', 'Apr 28', 'May 06', 'May 14', 'May 20'],
-      tooltip: 'May 14  0.9248 EUR', values: [.72, .65, .77, .56, .61, .35, .15, .20, .42, .33],
-      selectedIndex: 6,
-    ),
-  };
+  final _service = CurrencyService.instance;
+  HistorySnapshot? _history;
+  String? _error;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _service.addListener(_serviceChanged);
+    _loadPeriod(period);
+  }
+
+  @override
+  void dispose() {
+    _service.removeListener(_serviceChanged);
+    super.dispose();
+  }
+
+  void _serviceChanged() {
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadPeriod(String value) async {
+    setState(() {
+      period = value;
+      _loading = true;
+      _error = null;
+    });
+    try {
+      await _service.initialize();
+      final data = await _service.fetchHistory(
+        days: value == '1D'
+            ? 1
+            : value == '1W'
+            ? 7
+            : 30,
+      );
+      if (mounted) {
+        setState(() {
+          _history = data;
+          _error = null;
+          _loading = false;
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _error = error.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  _PeriodData? get _data {
+    final points = _history?.points ?? const <HistoryPoint>[];
+    if (points.isEmpty) return null;
+    final rates = points.map((p) => p.rate).toList();
+    final low = rates.reduce((a, b) => a < b ? a : b);
+    final high = rates.reduce((a, b) => a > b ? a : b);
+    final spread = high - low;
+    final values = rates
+        .map((r) => spread == 0 ? .5 : .82 - ((r - low) / spread) * .64)
+        .toList();
+    final first = rates.first, last = rates.last;
+    final difference = last - first;
+    final percent = first == 0 ? 0 : difference / first * 100;
+    final indexes = List<int>.generate(
+      5,
+      (i) => ((points.length - 1) * i / 4).round(),
+    ).toSet().toList();
+    final dates = indexes
+        .map(
+          (i) => period == '1D'
+              ? '${points[i].date.hour.toString().padLeft(2, '0')}:00'
+              : '${points[i].date.month}/${points[i].date.day}',
+        )
+        .toList();
+    final lastPoint = points.last;
+    final dateLabel = '${lastPoint.date.month}/${lastPoint.date.day}';
+    final change =
+        '${difference >= 0 ? '+' : ''}${difference.toStringAsFixed(4)} (${percent >= 0 ? '+' : ''}${percent.toStringAsFixed(2)}%)';
+    return _PeriodData(
+      rate: last.toStringAsFixed(4),
+      change: change,
+      inverse: (1 / last).toStringAsFixed(4),
+      caption:
+          'Past ${period == '1D'
+              ? '24 hours'
+              : period == '1W'
+              ? '7 days'
+              : '30 days'}',
+      dates: dates,
+      tooltip: '$dateLabel  ${last.toStringAsFixed(4)} EUR',
+      values: values,
+      selectedIndex: values.length - 1,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final data = _history[period]!;
+    final data =
+        _data ??
+        const _PeriodData(
+          rate: '—',
+          change: 'Loading history',
+          inverse: '—',
+          caption: 'Historical rates',
+          dates: ['—', '—', '—', '—', '—'],
+          tooltip: '',
+          values: [.5, .5],
+          selectedIndex: 1,
+        );
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
       children: [
@@ -60,7 +151,32 @@ class _TrendsScreenState extends State<TrendsScreen> {
                   const SizedBox(width: 5),
                   const Icon(Icons.swap_horiz, color: muted),
                   const Spacer(),
-                  _roundIcon(Icons.bookmark_border_rounded),
+                  IconButton(
+                    tooltip: _service.favorites.contains('EUR')
+                        ? 'Remove EUR from favorites'
+                        : 'Add EUR to favorites',
+                    onPressed: () {
+                      _service.toggleFavorite('EUR');
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            _service.favorites.contains('EUR')
+                                ? 'EUR added to favorites.'
+                                : 'EUR removed from favorites.',
+                          ),
+                        ),
+                      );
+                    },
+                    icon: Icon(
+                      _service.favorites.contains('EUR')
+                          ? Icons.bookmark_rounded
+                          : Icons.bookmark_border_rounded,
+                    ),
+                    style: IconButton.styleFrom(
+                      backgroundColor: const Color(0xFFE8EFFF),
+                      foregroundColor: const Color(0xFF38465E),
+                    ),
+                  ),
                 ],
               ),
               const SizedBox(height: 11),
@@ -69,19 +185,21 @@ class _TrendsScreenState extends State<TrendsScreen> {
                 textBaseline: TextBaseline.alphabetic,
                 children: [
                   AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 250),
-                      transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: child),
-                      child: Text(
-                        data.rate,
-                        key: ValueKey(data.rate),
-                        style: TextStyle(
-                          fontSize: 29,
-                          height: 1,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.1,
-                          color: ink,
-                        ),
-                      )),
+                    duration: const Duration(milliseconds: 250),
+                    transitionBuilder: (child, animation) =>
+                        FadeTransition(opacity: animation, child: child),
+                    child: Text(
+                      data.rate,
+                      key: ValueKey(data.rate),
+                      style: TextStyle(
+                        fontSize: 29,
+                        height: 1,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1.1,
+                        color: ink,
+                      ),
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   const Text(
                     'EUR',
@@ -102,16 +220,17 @@ class _TrendsScreenState extends State<TrendsScreen> {
                       borderRadius: BorderRadius.circular(20),
                     ),
                     child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 250),
-                        child: Text(
-                          '↗ ${data.change}',
-                          key: ValueKey(data.change),
-                          style: TextStyle(
-                            fontSize: 10,
-                            color: green,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        )),
+                      duration: const Duration(milliseconds: 250),
+                      child: Text(
+                        '↗ ${data.change}',
+                        key: ValueKey(data.change),
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: green,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
                   ),
                 ],
               ),
@@ -146,7 +265,7 @@ class _TrendsScreenState extends State<TrendsScreen> {
                     for (final p in ['1D', '1W', '1M'])
                       Expanded(
                         child: GestureDetector(
-                          onTap: () => setState(() => period = p),
+                          onTap: () => _loadPeriod(p),
                           child: Container(
                             alignment: Alignment.center,
                             decoration: BoxDecoration(
@@ -199,19 +318,55 @@ class _TrendsScreenState extends State<TrendsScreen> {
                 ],
               ),
               const SizedBox(height: 20),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    'Trend data unavailable: $_error',
+                    style: const TextStyle(color: muted, fontSize: 11),
+                  ),
+                )
+              else if (_history != null)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      _history!.isCached
+                          ? 'Offline cached data'
+                          : 'Live historical data',
+                      style: const TextStyle(color: muted, fontSize: 10),
+                    ),
+                  ),
+                ),
               SizedBox(
                 height: 190,
-                child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 350),
-                  child: TrendChart(key: ValueKey(period), data: data),
-                ),
+                child: _loading && _history == null
+                    ? const SizedBox(
+                        height: 190,
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    : AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 350),
+                        child: _TrendChart(key: ValueKey(period), data: data),
+                      ),
               ),
               const SizedBox(height: 4),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [for (var i = 0; i < data.dates.length; i++)
-                  Text(data.dates[i], style: TextStyle(color: i == 3 ? blue : muted,
-                      fontSize: 11, fontWeight: i == 3 ? FontWeight.w700 : FontWeight.normal))],
+                children: [
+                  for (var i = 0; i < data.dates.length; i++)
+                    Text(
+                      data.dates[i],
+                      style: TextStyle(
+                        color: i == 3 ? blue : muted,
+                        fontSize: 11,
+                        fontWeight: i == 3
+                            ? FontWeight.w700
+                            : FontWeight.normal,
+                      ),
+                    ),
+                ],
               ),
             ],
           ),
@@ -222,9 +377,16 @@ class _TrendsScreenState extends State<TrendsScreen> {
 }
 
 class _PeriodData {
-  const _PeriodData({required this.rate, required this.change, required this.inverse,
-    required this.caption, required this.dates, required this.tooltip,
-    required this.values, required this.selectedIndex});
+  const _PeriodData({
+    required this.rate,
+    required this.change,
+    required this.inverse,
+    required this.caption,
+    required this.dates,
+    required this.tooltip,
+    required this.values,
+    required this.selectedIndex,
+  });
   final String rate, change, inverse, caption, tooltip;
   final List<String> dates;
   final List<double> values;
@@ -238,18 +400,9 @@ BoxDecoration _cardDecoration() => BoxDecoration(
     BoxShadow(color: Color(0x08001B55), blurRadius: 5, offset: Offset(0, 2)),
   ],
 );
-Widget _roundIcon(IconData icon) => Container(
-  width: 36,
-  height: 36,
-  decoration: const BoxDecoration(
-    color: Color(0xFFE8EFFF),
-    shape: BoxShape.circle,
-  ),
-  child: Icon(icon, size: 20, color: const Color(0xFF38465E)),
-);
 
-class TrendChart extends StatelessWidget {
-  const TrendChart({super.key, required this.data});
+class _TrendChart extends StatelessWidget {
+  const _TrendChart({super.key, required this.data});
   final _PeriodData data;
   @override
   Widget build(BuildContext context) =>
@@ -263,10 +416,16 @@ class _TrendPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     // Values are normalized (0–1): x spreads evenly across width; y scales by
     // height, where 0 is the top and 1 the bottom of the canvas.
-    final points = data.values.asMap().entries.map((entry) => Offset(
-      size.width * entry.key / (data.values.length - 1),
-      size.height * entry.value,
-    )).toList();
+    final points = data.values
+        .asMap()
+        .entries
+        .map(
+          (entry) => Offset(
+            size.width * entry.key / (data.values.length - 1),
+            size.height * entry.value,
+          ),
+        )
+        .toList();
     final grid = Paint()
       ..color = const Color(0xFFE4E9F4)
       ..strokeWidth = 1;
@@ -363,5 +522,6 @@ class _TrendPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _TrendPainter oldDelegate) => oldDelegate.data != data;
+  bool shouldRepaint(covariant _TrendPainter oldDelegate) =>
+      oldDelegate.data != data;
 }
